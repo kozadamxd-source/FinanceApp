@@ -72,3 +72,29 @@ async def metrics(symbol: str):
         "silver_rule": None,
         "_raw": raw,
     }
+@app.get("/history")
+async def history(symbol: str, days: int = 30):
+    symbol = symbol.upper().lower()
+    url = f"https://stooq.com/q/d/l/?s={symbol}.pl&i=d"
+
+    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=15) as client:
+        r = await client.get(url)
+
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail="Błąd Stooq")
+
+    lines = r.text.strip().split("\n")
+    if len(lines) < 2:
+        raise HTTPException(status_code=404, detail="Brak danych dla tego symbolu")
+
+    # Pomijamy nagłówek, bierzemy ostatnie `days` sesji
+    data = []
+    for line in lines[1:][-days:]:
+        parts = line.split(",")
+        if len(parts) >= 5:
+            data.append({
+                "date": parts[0],
+                "close": float(parts[4])
+            })
+
+    return {"symbol": symbol.upper(), "history": data}
