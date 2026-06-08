@@ -17,4 +17,4 @@ def metrics(symbol: str):
         "receivables_to_liabilities": 0.35,
         "golden_rule": True,
         "silver_rule": False
-    }
+    } 
