@@ -1,7 +1,8 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from bs4 import BeautifulSoup
+import yfinance as yf
 
 app = FastAPI()
 
@@ -28,6 +29,19 @@ def parse_float(text: str):
         return float(cleaned)
     except ValueError:
         return None
+
+
+async def resolve_yahoo_ticker(symbol: str) -> str:
+    url = f"https://query2.finance.yahoo.com/v1/finance/search?q={symbol}&lang=pl&region=PL&quotesCount=5"
+    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=10) as client:
+        r = await client.get(url)
+    if r.status_code != 200:
+        return symbol
+    quotes = r.json().get("quotes", [])
+    wse = [q for q in quotes if q.get("exchange") == "WSE"]
+    if wse:
+        return wse[0]["symbol"].replace(".WA", "")
+    return symbol
 
 
 @app.get("/health")
@@ -72,42 +86,59 @@ async def metrics(symbol: str):
         "silver_rule": None,
         "_raw": raw,
     }
+
+
+@app.get("/search")
+async def search(q: str):
+    url = f"https://query2.finance.yahoo.com/v1/finance/search?q={q}&lang=pl&region=PL&quotesCount=5"
+    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=10) as client:
+        r = await client.get(url)
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail="Błąd Yahoo Search")
+    quotes = r.json().get("quotes", [])
+    wse = [q for q in quotes if q.get("exchange") == "WSE"]
+    return {
+        "results": [
+            {
+                "symbol_bankier": q.get("shortname", ""),
+                "symbol_yahoo": q.get("symbol", ""),
+                "name": q.get("longname", q.get("shortname", "")),
+            }
+            for q in wse
+        ]
+    }
+
+
 @app.get("/history")
 async def history(symbol: str, days: int = 30):
     symbol = symbol.upper()
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.WA?interval=1d&range={days}d"
+    yahoo_ticker = await resolve_yahoo_ticker(symbol)
 
-    async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=15) as client:
-        r = await client.get(url)
+    ticker = yf.Ticker(f"{yahoo_ticker}.WA")
+    hist = ticker.history(period=f"{days}d")
 
-    if r.status_code != 200:
-        raise HTTPException(status_code=502, detail="Błąd Yahoo Finance")
+    if hist.empty:
+        raise HTTPException(status_code=404, detail=f"Brak danych dla {symbol}")
 
-    json_data = r.json()
-
-    try:
-        result = json_data["chart"]["result"][0]
-        timestamps = result["timestamp"]
-        closes = result["indicators"]["quote"][0]["close"]
-        meta = result["meta"]
-
-        data = [
-            {
-                "date": str(__import__("datetime").date.fromtimestamp(ts)),
-                "close": round(closes[i], 2)
-            }
-            for i, ts in enumerate(timestamps)
-            if closes[i] is not None
-        ]
-
-        return {
-            "symbol": symbol,
-            "name": meta.get("longName", symbol),
-            "currency": meta.get("currency", "PLN"),
-            "current_price": round(meta.get("regularMarketPrice", 0), 2),
-            "week_high_52": round(meta.get("fiftyTwoWeekHigh", 0), 2),
-            "week_low_52": round(meta.get("fiftyTwoWeekLow", 0), 2),
-            "history": data,
+    data = [
+        {
+            "date": str(index.date()),
+            "open": round(row["Open"], 2),
+            "high": round(row["High"], 2),
+            "low": round(row["Low"], 2),
+            "close": round(row["Close"], 2),
+            "volume": int(row["Volume"]),
         }
-    except (KeyError, IndexError, TypeError) as e:
-        raise HTTPException(status_code=404, detail=f"Brak danych dla {symbol}: {str(e)}")
+        for index, row in hist.iterrows()
+    ]
+
+    info = ticker.fast_info
+
+    return {
+        "symbol": symbol,
+        "yahoo_ticker": yahoo_ticker,
+        "current_price": round(info.last_price, 2) if info.last_price else None,
+        "week_high_52": round(info.year_high, 2) if info.year_high else None,
+        "week_low_52": round(info.year_low, 2) if info.year_low else None,
+        "history": data,
+    }
