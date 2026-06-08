@@ -74,27 +74,40 @@ async def metrics(symbol: str):
     }
 @app.get("/history")
 async def history(symbol: str, days: int = 30):
-    symbol = symbol.upper().lower()
-    url = f"https://stooq.com/q/d/l/?s={symbol}.pl&i=d"
+    symbol = symbol.upper()
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}.WA?interval=1d&range={days}d"
 
     async with httpx.AsyncClient(headers=HEADERS, follow_redirects=True, timeout=15) as client:
         r = await client.get(url)
 
     if r.status_code != 200:
-        raise HTTPException(status_code=502, detail="Błąd Stooq")
+        raise HTTPException(status_code=502, detail="Błąd Yahoo Finance")
 
-    lines = r.text.strip().split("\n")
-    if len(lines) < 2:
-        raise HTTPException(status_code=404, detail="Brak danych dla tego symbolu")
+    json_data = r.json()
 
-    # Pomijamy nagłówek, bierzemy ostatnie `days` sesji
-    data = []
-    for line in lines[1:][-days:]:
-        parts = line.split(",")
-        if len(parts) >= 5:
-            data.append({
-                "date": parts[0],
-                "close": float(parts[4])
-            })
+    try:
+        result = json_data["chart"]["result"][0]
+        timestamps = result["timestamp"]
+        closes = result["indicators"]["quote"][0]["close"]
+        meta = result["meta"]
 
-    return {"symbol": symbol.upper(), "history": data}
+        data = [
+            {
+                "date": str(__import__("datetime").date.fromtimestamp(ts)),
+                "close": round(closes[i], 2)
+            }
+            for i, ts in enumerate(timestamps)
+            if closes[i] is not None
+        ]
+
+        return {
+            "symbol": symbol,
+            "name": meta.get("longName", symbol),
+            "currency": meta.get("currency", "PLN"),
+            "current_price": round(meta.get("regularMarketPrice", 0), 2),
+            "week_high_52": round(meta.get("fiftyTwoWeekHigh", 0), 2),
+            "week_low_52": round(meta.get("fiftyTwoWeekLow", 0), 2),
+            "history": data,
+        }
+    except (KeyError, IndexError, TypeError) as e:
+        raise HTTPException(status_code=404, detail=f"Brak danych dla {symbol}: {str(e)}")
